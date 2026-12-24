@@ -130,8 +130,12 @@ magpie login aws-quick        # 按提示选择登录方式
 - **消息体积**：整个 `user_message` 帧服务端上限 64KB（`text` 与
   `custom_prompt` 共享）。超大 system prompt / 工具 schema / 会话历史会自动
   压缩（schema 去注解、紧凑类型签名 / lite / 仅工具名逐级降级、历史从旧到新裁、
-  单条或并行 `tool_result` 按可用帧空间水桶均分），截断时回复里会带
-  `> [quick] …已截断` 提示。
+  单条或并行 `tool_result` 按可用帧空间水桶均分；新会话工具路径下若超大用户消息与
+  系统提示词争抢空间，会优先缩短 `custom_prompt`），截断时回复里会带
+  `> [quick] …已截断` 提示。当单条当前用户消息本身仍超出可用帧预算时（新会话和
+  复用会话均如此），插件会**保留尾部、截断开头**——这是基于“长上下文在前、
+  提问在末尾”的有意取舍；如果把指令写在开头而后面跟一篇超长文档（如
+  “总结以下内容：”+ 超长正文），开头的指令会被截掉。
 - **OAuth 登录仅限 consumer/social 通道**：重放的是桌面端 `quick.aws.com/sn`
   的 `social` provider 流程。走企业 IdP 的租户如果 issuer 不是 Amazon 社交 IdP
   可能无法完成——这种情况请改用本地凭据方式。浏览器 OAuth 路径没有本地 outpost，

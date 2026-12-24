@@ -208,10 +208,27 @@ test('tool request boundary logs metadata without request or schema content', as
   }
 })
 
-test('tool request boundary falls back to stderr when the host provides no logger', async () => {
+test('makeFetch stays silent by default when the host provides no logger', async () => {
+  const quietFake = await startFakeQuick({
+    script: () => [
+      { type: 'status', payload: { status: 'unknown_message_type' } },
+      { type: 'text_delta', payload: { delta: 'ok' } },
+      { type: 'message_complete', payload: { text: 'ok' } },
+    ],
+  })
+  const quietOutpost = {
+    outpostId: async () => 'quiet-outpost-1',
+    session: async () => ({
+      ws_host: quietFake.wsHost,
+      id_token: 'quiet-tok',
+      actor_arn: 'arn:quiet',
+      usable_until: Math.floor(Date.now() / 1000) + 600,
+    }),
+  }
+  const quietMgr = { ensure: async () => quietOutpost }
   const stderr = mock.method(console, 'error', () => {})
   try {
-    const res = await makeFetch(outpostMgr, {}, createSessionStore())('https://quick.aws.com/magpie-aws-quick/v1/chat/completions', {
+    const res = await makeFetch(quietMgr, {}, createSessionStore())('https://quick.aws.com/magpie-aws-quick/v1/chat/completions', {
       method: 'POST',
       body: JSON.stringify({
         model: 'fast',
@@ -220,11 +237,24 @@ test('tool request boundary falls back to stderr when the host provides no logge
       }),
     })
     assert.equal(res.status, 200, await res.text())
-    const lines = stderr.mock.calls.map((call) => String(call.arguments[0])).filter((line) => line.startsWith('[quick:tools] '))
-    assert.equal(lines.length, 1)
-    assert.deepEqual(JSON.parse(lines[0].slice('[quick:tools] '.length)).toolNames, ['Read'])
+    assert.equal(stderr.mock.calls.length, 0, 'no default console.error output for [ws], [quick:status], or [quick:tools]')
+
+    const logs = []
+    const res2 = await makeFetch(quietMgr, { log: (line) => logs.push(line) }, createSessionStore())('https://quick.aws.com/magpie-aws-quick/v1/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({
+        model: 'fast',
+        messages: [{ role: 'user', content: 'read a file' }],
+        tools: [{ type: 'function', function: { name: 'Read', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }],
+      }),
+    })
+    assert.equal(res2.status, 200, await res2.text())
+    assert.equal(stderr.mock.calls.length, 0)
+    assert.equal(logs.filter((line) => line.startsWith('[quick:tools] ')).length, 1)
+    assert.ok(logs.some((line) => line.includes('[quick:status] unknown_message_type')))
   } finally {
     stderr.mock.restore()
+    await quietFake.close()
   }
 })
 
@@ -1062,4 +1092,249 @@ test('large user turn survives even when the system prompt competes for the fram
   assert.equal(res.status, 200)
   const sent = fake.state.userMessages.at(-1).payload.text
   assert.ok(sent.includes(marker), 'request lost when system prompt competed for the frame')
+})
+
+test('oversized user turn tail-clips quickly within the frame budget', async () => {
+  const tools = [{ type: 'function', function: { name: 'Read', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }]
+  const marker = 'HUGE_FAST_TAIL_MARKER'
+  const userText = 'U'.repeat(150 * 1024) + '\n\n' + marker
+  const t0 = performance.now()
+  const res = await req({
+    model: 'fast',
+    messages: [
+      { role: 'system', content: 'S'.repeat(16 * 1024) },
+      { role: 'user', content: userText },
+    ],
+    tools,
+  })
+  const elapsedMs = performance.now() - t0
+  assert.equal(res.status, 200)
+  const p = fake.state.userMessages.at(-1).payload
+  assert.ok(p.text.includes(marker), 'tail question must survive')
+  assert.ok(jsonTextBytes(p.text) + jsonTextBytes(p.custom_prompt || '') <= 60 * 1024)
+  assert.ok(elapsedMs < 1000, `oversized user turn took too long: ${elapsedMs.toFixed(1)}ms`)
+})
+
+test('omitted tool preamble is not re-added when minimal preamble cannot fit alongside a huge user turn', async () => {
+  const logs = []
+  const tools = Array.from({ length: 2500 }, (_, i) => ({
+    type: 'function',
+    function: {
+      name: `huge_catalog_tool_name_${String(i).padStart(4, '0')}`,
+      description: 'desc',
+      parameters: { type: 'object', properties: { x: { type: 'string' } } },
+    },
+  }))
+  const marker = 'FINAL_ASK_WITH_2500_TOOLS'
+  const res = await req({
+    model: 'fast',
+    messages: [
+      { role: 'system', content: 'Be helpful.' },
+      { role: 'user', content: 'X'.repeat(70 * 1024) + '\n\n' + marker },
+    ],
+    tools,
+  }, { options: { log: (line) => logs.push(line) } })
+  assert.equal(res.status, 200)
+  const p = fake.state.userMessages.at(-1).payload
+  const totalBytes = jsonTextBytes(p.text) + jsonTextBytes(p.custom_prompt || '')
+  assert.ok(totalBytes <= 60 * 1024, `expected total payload <= 60KB, got ${totalBytes}`)
+  assert.ok(!p.text.includes('[Client tool calling]'), 'omitted preamble must stay omitted')
+  assert.ok(p.text.includes(marker), 'tail question must survive when preamble is omitted')
+  const diagnostic = JSON.parse(logs.find((line) => line.startsWith('[quick:tools] ')).slice('[quick:tools] '.length))
+  assert.equal(diagnostic.preambleTier, 'none')
+  assert.equal(diagnostic.preambleBytes, 0)
+  assert.equal(diagnostic.truncated, true)
+  assert.ok(diagnostic.truncationReasons.includes('preamble-omitted'))
+  assert.ok(!diagnostic.truncationReasons.includes('preamble-shrink-for-user'))
+})
+
+test('fresh tool path reports system prompt shrink in diagnostics and truncation note', async () => {
+  const logs = []
+  const tools = [{ type: 'function', function: { name: 'Read', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }]
+  const sys = 'S'.repeat(15 * 1024)
+  const marker = 'ASK_AFTER_47KB_CONTEXT'
+  const user = 'U'.repeat(47 * 1024) + '\n\n' + marker
+  const res = await req({
+    model: 'fast',
+    messages: [
+      { role: 'system', content: sys },
+      { role: 'user', content: user },
+    ],
+    tools,
+  }, { options: { log: (line) => logs.push(line) } })
+  assert.equal(res.status, 200)
+  const j = await res.json()
+  const p = fake.state.userMessages.at(-1).payload
+  assert.ok(p.text.includes(marker))
+  assert.ok(jsonTextBytes(p.custom_prompt) < 3000, 'system prompt shrank to make room for user turn')
+  const diagnostic = JSON.parse(logs.find((line) => line.startsWith('[quick:tools] ')).slice('[quick:tools] '.length))
+  assert.equal(diagnostic.preambleTier, 'full')
+  assert.equal(diagnostic.truncated, true)
+  assert.ok(diagnostic.truncationReasons.includes('system-shrink-for-user'))
+  assert.ok(diagnostic.instructionSourceBytes > 15 * 1024)
+  assert.equal(diagnostic.customPromptBytes, diagnostic.instructionBytes)
+  assert.ok(diagnostic.instructionBytes < 3000)
+  assert.match(j.choices[0].message.content, /64KB/)
+})
+
+test('reused thread does not overwrite persisted full custom_prompt with a shrunk copy', async () => {
+  const sessions = createSessionStore()
+  const logs = []
+  const tools = [{ type: 'function', function: { name: 'Read', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }]
+  const sys = { role: 'system', content: 'R'.repeat(20 * 1024) }
+
+  // Turn 1: fresh thread sends the full ~20.9KB custom_prompt
+  const r1 = await req({
+    model: 'fast',
+    tools,
+    messages: [sys, { role: 'user', content: 'start session' }],
+  }, { sessions, options: { log: (line) => logs.push(line) } })
+  assert.equal(r1.status, 200)
+  const j1 = await r1.json()
+  const p1 = fake.state.userMessages.at(-1)
+  assert.ok(jsonTextBytes(p1.payload.custom_prompt) > 20 * 1024)
+
+  // Turn 2: reused thread with a 40KB follow-up omits custom_prompt instead of sending a ~1.9KB shrunk version
+  const marker = 'FOLLOWUP_40KB_ASK'
+  const bigFollowup = 'F'.repeat(40 * 1024) + '\n\n' + marker
+  const r2 = await req({
+    model: 'fast',
+    tools,
+    messages: [
+      sys,
+      { role: 'user', content: 'start session' },
+      { role: 'assistant', content: j1.choices[0].message.content },
+      { role: 'user', content: bigFollowup },
+    ],
+  }, { sessions, options: { log: (line) => logs.push(line) } })
+  assert.equal(r2.status, 200)
+  const j2 = await r2.json()
+  const p2 = fake.state.userMessages.at(-1)
+  assert.equal(p2.threadId, p1.threadId)
+  assert.equal(p2.payload.custom_prompt, undefined, 'reused turn must omit custom_prompt rather than overwriting with a shrunk prompt')
+  assert.ok(p2.payload.text.includes(marker))
+  assert.ok(p2.payload.text.includes(bigFollowup), '40KB follow-up fits whole when custom_prompt is omitted')
+
+  // Turn 3: subsequent small follow-up still sends the full ~20.9KB custom_prompt
+  const r3 = await req({
+    model: 'fast',
+    tools,
+    messages: [
+      sys,
+      { role: 'user', content: 'start session' },
+      { role: 'assistant', content: j1.choices[0].message.content },
+      { role: 'user', content: bigFollowup },
+      { role: 'assistant', content: j2.choices[0].message.content },
+      { role: 'user', content: 'small follow-up' },
+    ],
+  }, { sessions, options: { log: (line) => logs.push(line) } })
+  assert.equal(r3.status, 200)
+  await r3.json()
+  const p3 = fake.state.userMessages.at(-1)
+  assert.equal(p3.threadId, p1.threadId)
+  assert.equal(p3.payload.custom_prompt, p1.payload.custom_prompt)
+
+  const diagnostics = logs.filter((line) => line.startsWith('[quick:tools] ')).map((line) => JSON.parse(line.slice('[quick:tools] '.length)))
+  assert.equal(diagnostics[1].reused, true)
+  assert.equal(diagnostics[1].sendCustomPrompt, false)
+  assert.equal(diagnostics[1].customPromptBytes, 0)
+  assert.equal(diagnostics[1].truncated, false)
+  assert.deepEqual(diagnostics[1].truncationReasons, [])
+})
+
+test('reused thread follow-up exceeding 64KB preserves the tail question', async () => {
+  const sessions = createSessionStore()
+  const logs = []
+  const tools = [{ type: 'function', function: { name: 'Read', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }]
+  const sys = { role: 'system', content: 'S'.repeat(16 * 1024) }
+
+  const r1 = await req({
+    model: 'fast',
+    tools,
+    messages: [sys, { role: 'user', content: 'turn 1' }],
+  }, { sessions, options: { log: (line) => logs.push(line) } })
+  assert.equal(r1.status, 200)
+  const j1 = await r1.json()
+  const p1 = fake.state.userMessages.at(-1)
+
+  const marker = 'REUSED_TURN_TAIL_ASK_MARKER'
+  const r2 = await req({
+    model: 'fast',
+    tools,
+    messages: [
+      sys,
+      { role: 'user', content: 'turn 1' },
+      { role: 'assistant', content: j1.choices[0].message.content },
+      { role: 'user', content: 'C'.repeat(70 * 1024) + '\n\n' + marker },
+    ],
+  }, { sessions, options: { log: (line) => logs.push(line) } })
+  assert.equal(r2.status, 200)
+  await r2.json()
+  const p2 = fake.state.userMessages.at(-1)
+  assert.equal(p2.threadId, p1.threadId)
+  assert.equal(p2.payload.custom_prompt, undefined)
+  assert.ok(jsonTextBytes(p2.payload.text) <= 60 * 1024)
+  assert.ok(p2.payload.text.includes(marker), 'tail question on oversized reused turn must survive')
+
+  const diagnostics = logs.filter((line) => line.startsWith('[quick:tools] ')).map((line) => JSON.parse(line.slice('[quick:tools] '.length)))
+  assert.equal(diagnostics[1].reused, true)
+  assert.equal(diagnostics[1].truncated, true)
+  assert.ok(diagnostics[1].truncationReasons.includes('delta-render'))
+})
+
+test('missing_thread fresh-retry may shrink system prompt for a large follow-up and logs it accurately', async () => {
+  let calls = 0
+  const retryFake = await startFakeQuick({
+    script: (p) => {
+      calls++
+      if (calls === 2) return [{ type: 'error', payload: { code: 'ThreadNotFoundException', message: 'thread not found' } }]
+      return defaultScript(p)
+    },
+  })
+  try {
+    const sessions = createSessionStore()
+    const mgr = {
+      ensure: async () => ({
+        outpostId: async () => 'retry-shrink-1',
+        session: async () => ({ ws_host: retryFake.wsHost, id_token: 't', actor_arn: 'arn:rs', usable_until: Math.floor(Date.now() / 1000) + 600 }),
+      }),
+    }
+    const tools = [{ type: 'function', function: { name: 'Read', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }]
+    const sys = { role: 'system', content: 'S'.repeat(16 * 1024) }
+    const logs = []
+    const r1 = await handleChatCompletions({
+      body: { model: 'fast', tools, messages: [sys, { role: 'user', content: 'first turn' }] },
+      outpostMgr: mgr, sessions, options: { identity: 'retry-shrink-acct', log: (line) => logs.push(line) },
+    })
+    const j1 = await r1.json()
+    const marker = 'FRESH_RETRY_47KB_MARKER'
+    const r2 = await handleChatCompletions({
+      body: {
+        model: 'fast',
+        tools,
+        messages: [
+          sys,
+          { role: 'user', content: 'first turn' },
+          { role: 'assistant', content: j1.choices[0].message.content },
+          { role: 'user', content: 'U'.repeat(47 * 1024) + '\n\n' + marker },
+        ],
+      },
+      outpostMgr: mgr, sessions, options: { identity: 'retry-shrink-acct', log: (line) => logs.push(line) },
+    })
+    assert.equal(r2.status, 200)
+    await r2.json()
+    const sent = retryFake.state.userMessages
+    assert.equal(sent.length, 3)
+    assert.equal(sent[1].payload.custom_prompt, undefined, 'reused attempt omitted custom_prompt')
+    assert.ok(jsonTextBytes(sent[2].payload.custom_prompt) < 3000, 'fresh retry shrank custom_prompt to keep large user turn')
+    assert.ok(sent[2].payload.text.includes(marker))
+    const diagnostics = logs.filter((line) => line.startsWith('[quick:tools] ')).map((line) => JSON.parse(line.slice('[quick:tools] '.length)))
+    assert.deepEqual(diagnostics.map((d) => d.requestKind), ['fresh', 'reused', 'fresh-retry'])
+    assert.equal(diagnostics[2].truncated, true)
+    assert.ok(diagnostics[2].truncationReasons.includes('system-shrink-for-user'))
+    assert.ok(diagnostics[2].instructionBytes < 3000)
+    assert.equal(diagnostics[2].customPromptBytes, diagnostics[2].instructionBytes)
+  } finally {
+    await retryFake.close()
+  }
 })

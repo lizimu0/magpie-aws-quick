@@ -265,4 +265,7 @@ measured `input_tokens≈67k`, `cache_read_tokens≈67k` (prompt-cache hit),
 - The whole `user_message` frame has a 64 KB cap (the server rejects larger
   with `FrameTooLarge`; `text` + `custom_prompt` share it),
   which the plugin budgets in `lib/handler.mjs`/`lib/translate.mjs`/
-  `lib/tools.mjs`; rendered payload always stays <60 KB.
+  `lib/tools.mjs`; rendered payload always stays <60 KB. Oversized current user
+  turns are head-clipped (tail-preserved) on both fresh and reused threads so
+  an ask at the end survives; leading instructions before an oversized document
+  are therefore clipped as an intentional trade-off.
