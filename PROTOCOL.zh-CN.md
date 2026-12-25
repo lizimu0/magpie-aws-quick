@@ -253,4 +253,6 @@ OpenAI `tool_calls`。
 - 整个 `user_message` 帧有 64KB 上限（超限服务端拒发 `FrameTooLarge`；
   `text` 与 `custom_prompt` 共享该预算），插件在
   `lib/handler.mjs`/`lib/translate.mjs`/`lib/tools.mjs` 里做了尺寸预算；
-  渲染载荷始终 <60KB。
+  渲染载荷始终 <60KB。单条超长当前用户消息在新会话和复用会话下均按**保留尾部、
+  截断开头**处理以保住末尾提问；指令在开头且后接超长文档时开头指令会被裁掉
+  （有意取舍）。

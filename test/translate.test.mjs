@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { textOf, modeFor, effortFor, renderTranscript, renderDelta, fairBlockCaps, byteLen, capText, UPSTREAM_TEXT_LIMIT } from '../lib/translate.mjs'
+import { textOf, modeFor, effortFor, renderTranscript, renderDelta, fairBlockCaps, byteLen, jsonTextBytes, capText, capTail, UPSTREAM_TEXT_LIMIT } from '../lib/translate.mjs'
 
 test('textOf handles strings, parts arrays, and junk', () => {
   assert.equal(textOf('hi'), 'hi')
@@ -94,6 +94,41 @@ test('capText truncates by bytes with marker and respects budget', () => {
   const cjk = capText('汉'.repeat(5000), 4096)
   assert.ok(byteLen(cjk) <= 4096)
   assert.ok(cjk.includes('truncated'))
+  // surrogate pairs stay intact even under JSON byte measurement
+  assert.equal(capText('😀aaa', 4, jsonTextBytes), '😀')
+})
+
+test('capTail preserves tail, handles surrogates, and stays fast on huge inputs', () => {
+  assert.equal(capTail('short', 4096), 'short')
+  const tail = 'FINAL_TAIL_MARKER'
+  const out = capTail('x'.repeat(10 * 1024) + tail, 4096)
+  assert.ok(byteLen(out) <= 4096)
+  assert.ok(out.startsWith('…[truncated]\n'))
+  assert.ok(out.endsWith(tail))
+
+  // CJK and surrogate pairs: stay within budget and never split a surrogate pair
+  const brokenSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/
+  const emojiOut = capTail('😀'.repeat(5000) + '🎉END', 4096, jsonTextBytes)
+  assert.ok(jsonTextBytes(emojiOut) <= 4096)
+  assert.ok(emojiOut.endsWith('🎉END'))
+  assert.ok(!brokenSurrogate.test(emojiOut))
+  // Edge case where naive binary search on jsonTextBytes can skip a fitting emoji
+  assert.equal(capTail('aaa😀', 4, jsonTextBytes), '😀')
+  assert.equal(capTail('hello world 1234567890', 10), '1234567890')
+  assert.equal(capTail('anything', 0), '')
+
+  // Performance regression: O(N log N) instead of quadratic O(N^2) on huge turns
+  const hugeAscii = 'a'.repeat(200 * 1024) + '\n' + tail
+  const hugeCjk = '汉'.repeat(40 * 1024) + '\n中文尾标'
+  const t0 = performance.now()
+  const cappedAscii = capTail(hugeAscii, UPSTREAM_TEXT_LIMIT, jsonTextBytes)
+  const cappedCjk = capTail(hugeCjk, UPSTREAM_TEXT_LIMIT, jsonTextBytes)
+  const elapsedMs = performance.now() - t0
+  assert.ok(jsonTextBytes(cappedAscii) <= UPSTREAM_TEXT_LIMIT)
+  assert.ok(cappedAscii.endsWith(tail))
+  assert.ok(jsonTextBytes(cappedCjk) <= UPSTREAM_TEXT_LIMIT)
+  assert.ok(cappedCjk.endsWith('中文尾标'))
+  assert.ok(elapsedMs < 500, `capTail took too long on huge inputs: ${elapsedMs.toFixed(1)}ms`)
 })
 
 test('renderTranscript drops oldest history first, keeps final user turn', () => {
@@ -114,14 +149,15 @@ test('renderTranscript drops oldest history first, keeps final user turn', () =>
   assert.ok(byteLen(out) <= 8000)
 })
 
-test('renderTranscript caps oversized system prompt and user turn', () => {
-  const messages = [{ role: 'user', content: 'u'.repeat(30 * 1024) }]
+test('renderTranscript keeps the newest user turn whole and caps the system prompt', () => {
+  const user = 'u'.repeat(30 * 1024)
+  const messages = [{ role: 'user', content: user }]
   const stats = {}
   const out = renderTranscript(messages, 's'.repeat(40 * 1024), { maxBytes: UPSTREAM_TEXT_LIMIT, stats })
-  assert.ok(stats.truncated)
-  assert.ok(out.includes('[truncated]'))
+  assert.ok(stats.truncated) // system prompt was capped to make room
   assert.ok(byteLen(out) <= UPSTREAM_TEXT_LIMIT)
-  assert.ok(out.endsWith('[truncated]')) // user turn itself was capped
+  assert.ok(out.includes(user)) // the current request is preserved whole (not clipped to 20KB)
+  assert.ok(out.endsWith(user)) // and it is the tail the model reads last
 })
 
 test('renderDelta caps oversized tool results per block', () => {
@@ -223,4 +259,58 @@ test('fairBlockCaps prioritizes user question over earlier tool results and keep
   for (let i = 0; i < 30; i++) {
     assert.ok(outMany.includes(`[tool_result read c${i}]`), `tool_result c${i} should be preserved`)
   }
+})
+
+test('renderDelta preserves the tail question of an oversized follow-up user turn', () => {
+  const ask = 'FOLLOWUP_FINAL_ASK_MARKER'
+  const hugeFollowup = 'B'.repeat(70 * 1024) + '\n\n' + ask
+  const delta = [{ role: 'user', content: hugeFollowup }]
+  const caps = fairBlockCaps(delta, 58 * 1024)
+  const stats = {}
+  const out = renderDelta(delta, { maxBytes: 58 * 1024, stats, ...caps })
+  assert.ok(stats.truncated)
+  assert.ok(byteLen(out) <= 58 * 1024)
+  assert.ok(out.includes('[truncated]'))
+  assert.ok(out.endsWith(ask), 'follow-up tail question must survive on reused threads')
+
+  // Also preserves tail when called directly without fairBlockCaps under a tighter budget
+  const directStats = {}
+  const directOut = renderDelta(delta, { maxBytes: 4096, stats: directStats })
+  assert.ok(directStats.truncated)
+  assert.ok(byteLen(directOut) <= 4096)
+  assert.ok(directOut.endsWith(ask))
+
+  // Preceded by an older tool result: follow-up user tail still wins
+  const withTool = [
+    { role: 'tool', tool_call_id: 'c1', name: 'read', content: 'T'.repeat(30 * 1024) },
+    { role: 'user', content: hugeFollowup },
+  ]
+  const withToolCaps = fairBlockCaps(withTool, 58 * 1024)
+  const withToolStats = {}
+  const withToolOut = renderDelta(withTool, { maxBytes: 58 * 1024, stats: withToolStats, ...withToolCaps })
+  assert.ok(withToolStats.truncated)
+  assert.ok(byteLen(withToolOut) <= 58 * 1024)
+  assert.ok(withToolOut.endsWith(ask))
+})
+
+test('tail preservation clips a leading instruction placed before an oversized document (documented trade-off)', () => {
+  const leadingInstruction = '总结以下内容：'
+  const tailMarker = 'DOC_TAIL_END_MARKER'
+  const prompt = `${leadingInstruction}\n${'D'.repeat(80 * 1024)}\n${tailMarker}`
+
+  const freshStats = {}
+  const freshOut = renderTranscript([{ role: 'user', content: prompt }], '', { maxBytes: 58 * 1024, stats: freshStats })
+  assert.ok(freshStats.truncated)
+  assert.ok(byteLen(freshOut) <= 58 * 1024)
+  assert.ok(!freshOut.includes(leadingInstruction))
+  assert.ok(freshOut.endsWith(tailMarker))
+
+  const delta = [{ role: 'user', content: prompt }]
+  const deltaCaps = fairBlockCaps(delta, 58 * 1024)
+  const deltaStats = {}
+  const deltaOut = renderDelta(delta, { maxBytes: 58 * 1024, stats: deltaStats, ...deltaCaps })
+  assert.ok(deltaStats.truncated)
+  assert.ok(byteLen(deltaOut) <= 58 * 1024)
+  assert.ok(!deltaOut.includes(leadingInstruction))
+  assert.ok(deltaOut.endsWith(tailMarker))
 })
